@@ -399,6 +399,46 @@ class CloudRuAPIClient:
         response = self._request_with_auth('get', url, headers=headers)
         return response.json()
 
+    def _get_running_notebooks(self, page_size=100):
+        """Yield running Jupyter servers once per notebook ID in this workspace."""
+        self._refresh_token()
+        headers = {
+            'accept': 'application/json',
+            'x-api-key': self.x_api_key,
+            'authorization': self.access_token,
+            'x-workspace-id': self.x_workspace_id,
+        }
+        url = f'{self.API_URL}/notebooks/v3/notebooks'
+        seen_pages = set()
+        seen_ids = set()
+        offset = 0
+        while True:
+            response = self._request_with_auth(
+                'get', url, headers=headers,
+                params={'status': 'running', 'limit': page_size, 'offset': offset},
+            )
+            if response.status_code >= 400:
+                raise RuntimeError(f'List running Jupyter notebooks failed (HTTP {response.status_code}).')
+            data = response.json()
+            page = data.get('notebooks') if isinstance(data, dict) else None
+            if not isinstance(page, list) or not all(
+                isinstance(notebook, dict) and isinstance(notebook.get('uid'), str) and notebook['uid']
+                for notebook in page
+            ):
+                raise RuntimeError('Unexpected response when listing running Jupyter notebooks.')
+            if not page:
+                return
+
+            ids = tuple(notebook['uid'] for notebook in page)
+            if ids in seen_pages:
+                raise RuntimeError('Jupyter notebook pagination did not advance.')
+            seen_pages.add(ids)
+            for notebook in page:
+                if str(notebook.get('status')).casefold() == 'running' and notebook['uid'] not in seen_ids:
+                    seen_ids.add(notebook['uid'])
+                    yield notebook
+            offset += len(page)
+
     def _get_workspace_info(self, workspace_id=None):
         """Get workspace information including connected allocations.
 
@@ -1918,6 +1958,18 @@ class CloudRuAPIClient:
             return all_results
         return None
 
+    def _workspace_usage(self, regions, n_last):
+        usage = self.used_resources(regions=regions, n_last=n_last, return_data=True, show_table=False)
+        by_region = {row['region']: dict(row, running_notebooks=0, notebook_gpus=0) for row in usage['rows']}
+        for notebook in self._get_running_notebooks():
+            row = by_region.get(notebook.get('region'))
+            if row is not None:
+                gpus = self._resource_gpu_count(notebook.get('instanceType') or '')
+                row['running_notebooks'] += 1
+                row['notebook_gpus'] += gpus
+                row['gpus_total'] += gpus
+        return {'workspace': usage['workspace'], 'rows': list(by_region.values())}
+
     def used_resources(self, regions=['SR006'], n_last=1000, table_width=160, return_data=False, show_table=True):
         """Show currently used GPU resources by region.
 
@@ -2377,18 +2429,22 @@ class CloudRuAPIClient:
         return row
 
     def _render_jobs_table(self, jobs_data, table_title, time_column, time_getter, time_raw_getter,
-                           table_width=160, show_table=True, allocation_context=False, show_priority=False):
+                           table_width=160, show_table=True, allocation_context=False, show_priority=False,
+                           show_allocation=False):
         show_user = any(self._job_user(job) for job in jobs_data)
         console = Console(width=table_width)
-        table = Table(title=table_title)
+        compact = show_allocation and console.width <= 100
+        table = Table(title=table_title, padding=(0, 0) if compact else (0, 1))
         table.add_column(time_column, justify='left', style='cyan',
                          overflow='fold' if allocation_context else 'ellipsis')
-        table.add_column('Job ID', no_wrap=True, justify='left', style='magenta', overflow='ellipsis',
+        table.add_column('Job ID', no_wrap=not compact, justify='left', style='magenta', overflow='ellipsis',
                          max_width=max(1, console.width // 3) if allocation_context or show_user else None)
         table.add_column('Status', justify='center', style='green')
         if allocation_context and show_priority:
             table.add_column('P', justify='center', width=2, no_wrap=True)
         table.add_column('Region', justify='center', style='yellow')
+        if show_allocation:
+            table.add_column('Allocation', overflow='fold', min_width=10 if compact else None)
         table.add_column('GPUs', justify='center')
         table.add_column('Description', overflow='fold')
         if allocation_context:
@@ -2421,6 +2477,8 @@ class CloudRuAPIClient:
                     }.get(row['priority'], '—' if not row['priority'] else '?')]
                       if allocation_context and show_priority else []),
                     row['region'],
+                    *([Text(str(job.get('allocation_name') or job.get('allocation_id') or '—'))]
+                      if show_allocation else []),
                     row['gpus'],
                     row['description'],
                     *([str(row['workspace_name'] or row['workspace_id'] or '')]
@@ -2433,7 +2491,7 @@ class CloudRuAPIClient:
         return rendered_rows
 
     def jobs(self, status_in=[], status_not_in=[], regions=['SR006'], n_last=1000, table_width=None,
-             return_data=False, show_table=True, allocation_name=None):
+             return_data=False, show_table=True, allocation_name=None, *, show_allocation=False):
         """Display jobs sorted by creation date.
 
         Args:
@@ -2445,6 +2503,7 @@ class CloudRuAPIClient:
             return_data (bool, optional): Return normalized rows.
             show_table (bool, optional): Print rich table output.
             allocation_name (str, optional): Allocation name to filter jobs by.
+            show_allocation (bool, optional): Include the allocation in the table.
 
         Returns:
             list[dict] | None: Normalized rows when return_data=True.
@@ -2464,6 +2523,7 @@ class CloudRuAPIClient:
             time_raw_getter=lambda job: job.get('created_dt'),
             table_width=table_width,
             show_table=show_table,
+            show_allocation=show_allocation,
         )
         if return_data:
             return rendered_rows

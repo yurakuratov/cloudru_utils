@@ -502,6 +502,9 @@ Use the `Job ID` printed by submission or shown by `cloudru jobs list` wherever
 cloudru jobs list
 ```
 
+The list shows jobs in the selected profile's workspace across every region with
+an attached allocation, including PAYG jobs in those regions.
+
 | Task | Command |
 | --- | --- |
 | Inspect one job | `cloudru jobs status <JOB_ID>` |
@@ -516,12 +519,17 @@ Replace `<ALLOCATION_NAME>` with a name from `cloudru allocations list`.
 
 ```bash
 cloudru jobs list --n 20 --status Running,Pending
+cloudru jobs list --region SR004,SR006
+cloudru jobs list --show-allocation
 cloudru jobs list --allocation-name <ALLOCATION_NAME>
 cloudru jobs finished --status Completed,Succeeded --n 20
 ```
 
-`cloudru jobs kill` accepts multiple job IDs. Add `--yes` to confirm deletion
-without an interactive prompt.
+Repeat `--region` or use a comma-separated list to select regions explicitly.
+`--n` limits the number of jobs per region.
+
+`cloudru jobs kill` accepts multiple job IDs and uses each job's reported region.
+Use `--region` to require a specific region or `--yes` to skip the confirmation prompt.
 
 </details>
 
@@ -539,7 +547,7 @@ cloudru allocations resources
 | Inspect jobs and notebooks on nodes | `cloudru allocations workloads` |
 | Inspect running and waiting jobs in custom queues | `cloudru allocations queue` |
 | Find available instance types | `cloudru resources available` |
-| Report GPU usage | `cloudru resources used` |
+| Report job and Jupyter GPU usage | `cloudru resources used` |
 | List supported instance types | `cloudru resources instance-types` |
 | List accessible workspaces | `cloudru workspace list` |
 
@@ -556,7 +564,8 @@ cloudru allocations queue
 cloudru allocations workloads --type notebook
 cloudru resources available --allocation <ALLOCATION_NAME_OR_ID>
 cloudru resources available --all
-cloudru resources used --region <REGION> --n 2000
+cloudru resources used --region SR004,SR006 --n 2000
+cloudru resources used --all
 ```
 
 Use `cloudru allocations queue --priority` to show the optional `P` column:
@@ -564,8 +573,15 @@ Use `cloudru allocations queue --priority` to show the optional `P` column:
 The full API value is preserved as `priority` in `--json` output.
 
 For `resources available`, `--all` includes instance types with zero availability.
-For `resources used`, `--all` queries all configured profiles and reports individual
-profile errors while continuing with successful profiles.
+`resources used` combines allocation and PAYG usage by connected region for the
+selected workspace. Repeat `--region` or use a comma-separated list to select
+regions explicitly. `--n` limits jobs per region. Running Jupyter notebooks are
+counted separately. CPU-only workloads count toward workloads and add zero GPUs.
+Pending job GPUs represent requested capacity and are included in the per-region
+`Total GPUs` column. The summary's `Running GPUs total` counts GPUs in running
+jobs and notebooks.
+With `--all`, the command counts each saved workspace once and reports profile
+errors alongside results from successful profiles.
 
 </details>
 

@@ -158,14 +158,18 @@ def _fail(exc: Exception, debug: bool) -> None:
     raise typer.Exit(1)
 
 
-def _build_client(profile: str) -> tuple[CloudRuAPIClient, dict]:
-    cfg = load_profile(profile=profile, include_env=True)
+def _build_client(profile: str, *, saved_only: bool = False) -> tuple[CloudRuAPIClient, dict]:
+    cfg = load_profile(profile=profile, include_env=not saved_only)
     if not cfg.get("client_id") or not cfg.get("client_secret"):
         raise RuntimeError(
             f"Missing credentials for profile '{profile}'. Run `cloudru init --profile {profile}` first."
         )
 
-    access_token, access_token_expires_at = load_cached_token(profile=profile)
+    if saved_only and (not cfg.get("x_workspace_id") or not cfg.get("x_api_key")):
+        raise RuntimeError(f"Missing saved workspace credentials for profile '{profile}'.")
+
+    # The profile cache may contain a token issued for environment overrides.
+    access_token, access_token_expires_at = (None, None) if saved_only else load_cached_token(profile=profile)
 
     client = CloudRuAPIClient(
         client_id=cfg["client_id"],
@@ -174,7 +178,7 @@ def _build_client(profile: str) -> tuple[CloudRuAPIClient, dict]:
         x_workspace_id=cfg.get("x_workspace_id") or None,
         access_token=access_token,
         access_token_expires_at=access_token_expires_at,
-        token_persist_callback=lambda token, expires_at: save_cached_token(profile, token, expires_at),
+        token_persist_callback=(None if saved_only else lambda token, expires_at: save_cached_token(profile, token, expires_at)),
     )
     return client, cfg
 
@@ -267,6 +271,18 @@ def _parse_csv_options(values: list[str]) -> list[str]:
             if item and item not in parsed:
                 parsed.append(item)
     return parsed
+
+
+def _connected_workspace_regions(client: CloudRuAPIClient) -> list[str]:
+    workspace = client.get_workspace_info(refresh=False)
+    regions = list(dict.fromkeys(
+        allocation["cluster_key"]
+        for allocation in workspace.get("allocations") or []
+        if allocation.get("cluster_key")
+    ))
+    if not regions:
+        raise RuntimeError("No connected regions found for this workspace. Specify one or more with --region.")
+    return regions
 
 
 def _parse_cost_since(value: str, now: Optional[datetime] = None) -> datetime:
@@ -1016,104 +1032,141 @@ def cmd_available_resources(
         _fail(exc, debug_mode)
 
 
-@resources_app.command("used", help="Show currently used GPUs (running/pending)")
+def _usage_group_cell(fields, widths, values) -> Text:
+    cell = Text()
+    for key, _, _, color in fields:
+        if cell:
+            cell.append(" ")
+        cell.append(str(values[key]).rjust(widths[key]), style=color)
+    return cell
+
+
+def _usage_table(rows: list[dict], scope: str, table_width: int, all_profiles: bool) -> Table:
+    groups = (
+        ("Jobs", (
+            ("running_jobs", "Running", "Running jobs", None),
+            ("pending_jobs", "Pending", "Pending jobs", None),
+        )),
+        ("Job GPUs", (
+            ("gpus_running", "Running", "Running job GPUs", "green"),
+            ("gpus_pending", "Pending", "Pending job GPUs", None),
+        )),
+        ("Notebooks", (
+            ("running_notebooks", "Running", "Running notebooks", None),
+            ("notebook_gpus", "GPUs", "Notebook GPUs", "green"),
+        )),
+    )
+    fields = tuple(field for _, pair in groups for field in pair) + (("gpus_total", "Total GPUs", "Total GPUs", "cyan"),)
+    widths = {key: max(len(label), max((len(str(row[key])) for row in rows), default=0))
+              for key, label, _, _ in fields}
+    region_width = max(len("Region"), max((len(row["region"]) for row in rows), default=0))
+    identity_width = 4
+    # Each group needs one interior space. The frame needs one separator per column plus one.
+    column_count = len(groups) + 2 + (2 if all_profiles else 0)
+    minimum_width = (sum(widths.values()) + len(groups) + region_width + column_count + 1
+                     + (2 * identity_width if all_profiles else 0))
+    grouped = table_width >= minimum_width
+    compact = grouped and table_width < max(100, minimum_width + 2 * column_count)
+    table = Table(title=f"Used Resources ({scope})", padding=(0, 0) if compact else (0, 1))
+    header_prefix = "\n" if grouped else ""
+    if all_profiles:
+        for label, color in (("Profile", "cyan"), ("Workspace", "magenta")):
+            table.add_column(header_prefix + label, style=color, no_wrap=not grouped,
+                             min_width=identity_width if grouped else None, max_width=max(1, table_width // 5))
+    table.add_column(header_prefix + "Region", style="yellow", width=region_width if grouped else None)
+    if grouped:
+        for label, pair in groups:
+            group_width = sum(widths[key] for key, _, _, _ in pair) + 1
+            header = Text(label.center(group_width) + "\n")
+            header.append_text(_usage_group_cell(pair, widths, {key: name for key, name, _, _ in pair}))
+            table.add_column(header, width=group_width, no_wrap=True)
+        table.add_column("\nTotal GPUs", justify="right", width=widths["gpus_total"],
+                         style="cyan", header_style="cyan", no_wrap=True)
+    else:
+        for _, _, label, color in fields:
+            table.add_column(label, justify="right", style=color, header_style=color)
+    for row in rows:
+        profile_cells = (Text(row["profile"]), Text(row["workspace"])) if all_profiles else ()
+        if grouped:
+            metrics = (*(_usage_group_cell(pair, widths, row) for _, pair in groups), str(row["gpus_total"]))
+        else:
+            metrics = tuple(str(row[key]) for key, _, _, _ in fields)
+        table.add_row(*profile_cells, row["region"], *metrics)
+    return table
+
+
+def _render_usage_report(rows: list[dict], scope: str, table_width: int, all_profiles: bool) -> None:
+    console = Console(width=table_width)
+    console.print(_usage_table(rows, scope, console.width, all_profiles))
+
+    totals = {key: sum(row[key] for row in rows) for key in (
+        "running_jobs", "pending_jobs", "gpus_running", "gpus_pending", "running_notebooks", "notebook_gpus",
+    )}
+    running_gpus_total = totals["gpus_running"] + totals["notebook_gpus"]
+    summary = Text.assemble(
+        ("Running jobs: ", "bold"), str(totals["running_jobs"]),
+        (" | Pending jobs: ", "bold"), str(totals["pending_jobs"]),
+        "\n",
+        ("GPUs running: ", "bold green"), (str(totals["gpus_running"]), "green"),
+        (" | GPUs pending: ", "bold yellow"), (str(totals["gpus_pending"]), "yellow"),
+        "\n",
+        ("Running notebooks: ", "bold"), str(totals["running_notebooks"]),
+        "\n",
+        ("GPUs in notebooks: ", "bold green"), (str(totals["notebook_gpus"]), "green"),
+        "\n",
+        ("Running GPUs total: ", "bold cyan"), (str(running_gpus_total), "cyan"),
+    )
+    console.print(Panel.fit(summary, title=f"Used Resources Summary ({scope})"))
+
+
+@resources_app.command("used", help="Show job and Jupyter GPU usage across connected regions")
 def cmd_used_resources(
     ctx: typer.Context,
-    region: Optional[list[str]] = typer.Option(None, "--region", help="Repeatable; default from profile"),
-    all_profiles: bool = typer.Option(False, "--all", help="Collect from all configured profiles"),
-    n: int = typer.Option(1000, "--n", min=1),
+    region: Optional[list[str]] = typer.Option(None, "--region", help="Repeatable or comma-separated; defaults to connected regions"),
+    all_profiles: bool = typer.Option(False, "--all", help="Collect from all saved profile workspaces"),
+    n: int = typer.Option(1000, "--n", min=1, help="Maximum jobs per region"),
     table_width: int = typer.Option(120, "--table-width"),
     profile: Optional[str] = typer.Option(None, "--profile", help="Profile name"),
     debug: bool = typer.Option(False, "--debug", help="Show full traceback on errors"),
 ) -> None:
     debug_mode = _resolve_debug(ctx, debug)
     try:
-        if not all_profiles:
-            client, cfg = _build_client(_resolve_profile(ctx, profile))
-            regions = region if region else [cfg.get("region") or "SR006"]
-            client.used_resources(regions=regions, n_last=n, table_width=table_width)
-            return
-
-        profiles = list_auth_profiles()
+        regions = _parse_csv_options(region or [])
+        if region and not regions:
+            raise RuntimeError("Specify at least one region with --region.")
+        profiles = list_auth_profiles() if all_profiles else [_resolve_profile(ctx, profile)]
         if not profiles:
             raise RuntimeError("No profiles found. Run `cloudru init --profile <name>` first.")
 
         combined_rows = []
         failed_profiles = []
-
-        total_running_jobs = 0
-        total_pending_jobs = 0
-        total_running_gpus = 0
-        total_pending_gpus = 0
+        counted_workspaces = set()
 
         for profile_name in profiles:
             try:
-                client, cfg = _build_client(profile_name)
-                regions = region if region else [cfg.get("region") or "SR006"]
-                data = client.used_resources(regions=regions, n_last=n, table_width=table_width,
-                                             return_data=True, show_table=False)
-                if not data:
-                    failed_profiles.append((profile_name, "empty response"))
+                client, _ = _build_client(profile_name, saved_only=True) if all_profiles else _build_client(profile_name)
+                if client.x_workspace_id in counted_workspaces:
                     continue
-
-                workspace = data.get("workspace", "Unknown workspace")
-                for row in data.get("rows", []):
-                    combined_rows.append({
-                        "profile": profile_name,
-                        "workspace": workspace,
-                        **row,
-                    })
-
-                totals = data.get("totals", {})
-                total_running_jobs += int(totals.get("running_jobs", 0))
-                total_pending_jobs += int(totals.get("pending_jobs", 0))
-                total_running_gpus += int(totals.get("gpus_running", 0))
-                total_pending_gpus += int(totals.get("gpus_pending", 0))
+                target_regions = regions or _connected_workspace_regions(client)
+                usage = client._workspace_usage(target_regions, n_last=n)
+                combined_rows.extend(
+                    {**row, "profile": profile_name, "workspace": usage["workspace"]}
+                    for row in usage["rows"]
+                )
+                counted_workspaces.add(client.x_workspace_id)
             except Exception as exc:
+                if not all_profiles:
+                    raise
+                if debug_mode:
+                    traceback.print_exc()
                 failed_profiles.append((profile_name, str(exc)))
 
-        if not combined_rows and failed_profiles:
+        if not combined_rows:
             details = "\n".join([f"- {name}: {err}" for name, err in failed_profiles])
             raise RuntimeError(f"Failed to collect data for all profiles:\n{details}")
 
-        table = Table(title="Used Resources (All Profiles)")
-        table.add_column("profile", style="cyan")
-        table.add_column("workspace", style="magenta")
-        table.add_column("region", style="yellow")
-        table.add_column("running_jobs", justify="right")
-        table.add_column("pending_jobs", justify="right")
-        table.add_column("gpus_running", justify="right", style="green")
-        table.add_column("gpus_pending", justify="right", style="yellow")
-        table.add_column("gpus_total", justify="right", style="cyan")
-
-        for row in combined_rows:
-            table.add_row(
-                row["profile"],
-                row["workspace"],
-                row["region"],
-                str(row["running_jobs"]),
-                str(row["pending_jobs"]),
-                str(row["gpus_running"]),
-                str(row["gpus_pending"]),
-                str(row["gpus_total"]),
-            )
-
-        totals_text = Text()
-        totals_text.append("Running jobs: ", style="bold")
-        totals_text.append(str(total_running_jobs))
-        totals_text.append(" | Pending jobs: ", style="bold")
-        totals_text.append(str(total_pending_jobs))
-        totals_text.append("\n")
-        totals_text.append("GPUs running: ", style="bold green")
-        totals_text.append(str(total_running_gpus), style="green")
-        totals_text.append(" | GPUs pending: ", style="bold yellow")
-        totals_text.append(str(total_pending_gpus), style="yellow")
-        totals_text.append(" | GPUs total: ", style="bold cyan")
-        totals_text.append(str(total_running_gpus + total_pending_gpus), style="cyan")
-
-        console = Console(width=table_width)
-        console.print(table)
-        Console().print(Panel.fit(totals_text, title="Used Resources Summary (All Profiles)"))
+        scope = "All Profiles" if all_profiles else f"Workspace: {combined_rows[0]['workspace']}"
+        _render_usage_report(combined_rows, scope, table_width, all_profiles)
 
         if failed_profiles:
             failed_text = Text()
@@ -1236,14 +1289,15 @@ def cmd_resources_cost(
         _fail(exc, debug_mode)
 
 
-@jobs_app.command("list", help="List jobs by status and region")
+@jobs_app.command("list", help="List jobs in the profile workspace across connected regions")
 def cmd_jobs_list(
     ctx: typer.Context,
-    region: Optional[list[str]] = typer.Option(None, "--region", help="Repeatable; default from profile"),
+    region: Optional[list[str]] = typer.Option(None, "--region", help="Repeatable or comma-separated; defaults to connected regions"),
     status: Optional[list[str]] = typer.Option(None, "--status", help="Repeatable or comma-separated"),
     status_not: Optional[list[str]] = typer.Option(None, "--status-not", help="Repeatable or comma-separated"),
     allocation_name: Optional[str] = typer.Option(None, "--allocation-name", help="Filter jobs within the current workspace by allocation name"),
-    n: int = typer.Option(20, "--n", min=1),
+    show_allocation: bool = typer.Option(False, "--show-allocation", help="Show the Allocation column"),
+    n: int = typer.Option(20, "--n", min=1, help="Maximum jobs per region"),
     table_width: Optional[int] = typer.Option(None, "--table-width", min=1, help="Table width; default: terminal width"),
     profile: Optional[str] = typer.Option(None, "--profile", help="Profile name"),
     debug: bool = typer.Option(False, "--debug", help="Show full traceback on errors"),
@@ -1253,15 +1307,19 @@ def cmd_jobs_list(
         normalized_status = _normalize_status_list(status or [], "--status")
         normalized_status_not = _normalize_status_list(status_not or [], "--status-not")
 
-        client, cfg = _build_client(_resolve_profile(ctx, profile))
-        regions = region if region else [cfg.get("region") or "SR006"]
+        regions = _parse_csv_options(region or [])
+        if region and not regions:
+            raise RuntimeError("Specify at least one region with --region.")
+
+        client, _ = _build_client(_resolve_profile(ctx, profile))
         client.jobs(
             status_in=normalized_status,
             status_not_in=normalized_status_not,
-            regions=regions,
+            regions=regions or _connected_workspace_regions(client),
             n_last=n,
             table_width=table_width,
             allocation_name=allocation_name,
+            show_allocation=show_allocation,
         )
     except Exception as exc:
         _fail(exc, debug_mode)
@@ -1404,34 +1462,54 @@ def cmd_jobs_exec(
     _run_ssh_command(command, dry_run=dry_run, debug=debug_mode)
 
 
-@jobs_app.command("kill", help="Delete one or more jobs")
+def _verify_job_stopped(client: CloudRuAPIClient, job_id: str) -> None:
+    stopped_statuses = {status.casefold() for status in client.TERMINAL_JOB_STATUSES} | {"job not found"}
+    for attempt in range(10):
+        if attempt:
+            time.sleep(1)
+        job = client._get_job_status(job_id)
+        status = str(job.get("status") or "unknown")
+        if job.get("job_name") == job_id and status.casefold() in stopped_statuses:
+            return
+    raise RuntimeError(f"Cloud.ru acknowledged deletion. Stop could not be verified. Last status: {status}.")
+
+
+@jobs_app.command("kill", help="Delete one or more jobs in their reported regions")
 def cmd_jobs_kill(
     ctx: typer.Context,
     job_ids: list[str] = typer.Argument(..., help="One or more job IDs"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt"),
-    region: Optional[str] = typer.Option(None, "--region"),
+    region: Optional[str] = typer.Option(None, "--region", help="Require jobs to be in this region"),
     profile: Optional[str] = typer.Option(None, "--profile", help="Profile name"),
     debug: bool = typer.Option(False, "--debug", help="Show full traceback on errors"),
 ) -> None:
     debug_mode = _resolve_debug(ctx, debug)
     try:
         profile_name = _resolve_profile(ctx, profile)
-        client, cfg = _build_client(profile_name)
-        target_region = region or cfg.get("region") or "SR006"
-        workspace_name = "Unknown workspace"
-        try:
-            workspace_info = client.get_workspace_info(refresh=False)
-            if isinstance(workspace_info, dict):
-                workspace_name = workspace_info.get("name") or workspace_name
-        except Exception:
-            pass
+        client, _ = _build_client(profile_name)
+        targets = []
+        failed = []
+        for job_id in job_ids:
+            try:
+                job = client._get_job_status(job_id)
+                target_region = job.get("region")
+                if job.get("job_name") != job_id or not target_region:
+                    raise RuntimeError(job.get("error_message") or "Cloud.ru did not report this job's region.")
+                if region is not None and region != target_region:
+                    raise RuntimeError(f"Job is in {target_region}. Use --region {target_region} or omit --region.")
+                targets.append((job_id, target_region))
+            except Exception as exc:
+                if debug_mode:
+                    traceback.print_exc()
+                failed.append((job_id, str(exc)))
 
-        if not yes:
-            preview_ids = ", ".join(job_ids)
+        if targets and not yes:
+            workspace_name = client._workspace_title_label()
+            preview_jobs = "\n".join(f"{job_id} ({target_region})" for job_id, target_region in targets)
             confirmed = typer.confirm(
                 (
-                    f"Delete {len(job_ids)} job(s) in workspace {workspace_name} "
-                    f"(profile {profile_name}, region {target_region})?\n{preview_ids}"
+                    f"Delete {len(targets)} job(s) in workspace {workspace_name} "
+                    f"(profile {profile_name})?\n{preview_jobs}"
                 ),
                 default=False,
             )
@@ -1441,11 +1519,14 @@ def cmd_jobs_kill(
 
         console = Console()
         deleted_count = 0
-        failed = []
 
-        for job_id in job_ids:
+        for job_id, target_region in targets:
             try:
                 result = client.kill_job(job_id, region=target_region)
+                if isinstance(result, dict) and str(result.get("status")).casefold() == "deleted":
+                    if result.get("job_name") != job_id:
+                        raise RuntimeError("Cloud.ru returned a delete response for a different job.")
+                    _verify_job_stopped(client, job_id)
                 parsed = client.render_job_delete_response(result, console=console)
                 if parsed.get("ok"):
                     deleted_count += 1
@@ -1457,10 +1538,10 @@ def cmd_jobs_kill(
                 failed.append((job_id, str(exc)))
 
         client.render_job_delete_summary(requested=len(job_ids), deleted=deleted_count, failed=failed, console=console)
-        if failed:
-            raise typer.Exit(1)
     except Exception as exc:
         _fail(exc, debug_mode)
+    if failed:
+        raise typer.Exit(1)
 
 
 def _submit_with_retry(client, payload: dict, *, retry: bool, interval: int, timeout: Optional[int]):
